@@ -1,5 +1,4 @@
 import asyncio
-import getpass
 import json
 import os
 import random
@@ -17,11 +16,9 @@ BASE = Path(__file__).resolve().parent
 CONFIG = BASE / "market_config.json"
 
 # Only these four markets are enabled.
-SYMBOLS = ["SUI-USDC", "SOL-USDC", "DOGE-USDC", "HYPE-USDC", "ETH-USDC", "BTC-USDC", "GOLD-USDC", "ZEC-USDC"]
+SYMBOLS = ["SOL-USDC", "HYPE-USDC", "SUI-USDC"]
 
-SIDES = ["BUY"] * 4 + ["SELL"] * 4
-random.shuffle(SIDES)
-SIDE_BY_SYMBOL = dict(zip(SYMBOLS, SIDES))
+SIDE_BY_SYMBOL = {"SOL-USDC": "BUY", "HYPE-USDC": "BUY", "SUI-USDC": "SELL"}
 
 LIVE = os.getenv("ENABLE_TESTNET_ORDERS", "").strip() == "YES"
 
@@ -142,7 +139,7 @@ def get_book_function(market_api, symbol):
 
 def make_intent(cfg, bids, asks, symbol):
     side = SIDE_BY_SYMBOL[symbol]
-    target_usd = D(str(random.uniform(1550, 2000))).quantize(Decimal("0.01"))
+    target_usd = Decimal("2000.00")
     price = oe.maker_price(
         side, bids, asks, D(cfg["tick_size"]), symbol
     )
@@ -219,12 +216,12 @@ async def main():
     subaccount = None
 
     if LIVE:
-        subaccount = input("Testnet subaccount: ").strip()
+        subaccount = os.getenv("TESTNET_SUBACCOUNT", "").strip()
+        private_key = os.getenv("TESTNET_PRIVATE_KEY", "").strip()
         if not subaccount:
-            raise ValueError("Subaccount cannot be empty")
-        private_key = getpass.getpass("Testnet private key: ").strip()
+            raise ValueError("TESTNET_SUBACCOUNT environment variable is required")
         if not private_key:
-            raise ValueError("Private key cannot be empty")
+            raise ValueError("TESTNET_PRIVATE_KEY environment variable is required")
         chain = dx.ChainClient(
             net="testnet",
             wait_for_finalized=False,

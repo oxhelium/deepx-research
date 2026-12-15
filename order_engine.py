@@ -10,14 +10,9 @@ from bot_log import error as log_error
 
 PRICE_SCALE = Decimal("1000000")
 PCT_BY_SYMBOL = {
-    "SUI-USDC": Decimal("0.00015"),
     "SOL-USDC": Decimal("0.00015"),
-    "DOGE-USDC": Decimal("0.00015"),
-    "HYPE-USDC": Decimal("0.0005"),
-    "ETH-USDC": Decimal("0.004"),
-    "BTC-USDC": Decimal("0.001"),
-    "GOLD-USDC": Decimal("0.0005"),
-    "ZEC-USDC": Decimal("0.0005"),
+    "HYPE-USDC": Decimal("0.00015"),
+    "SUI-USDC": Decimal("0.00015"),
 }
 ORDER_LIFETIME = 15
 POLL_INTERVAL = 0.20
