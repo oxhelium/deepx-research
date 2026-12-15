@@ -13,11 +13,11 @@ PCT_BY_SYMBOL = {
     "SUI-USDC": Decimal("0.00015"),
     "SOL-USDC": Decimal("0.00015"),
     "DOGE-USDC": Decimal("0.00015"),
-    "HYPE-USDC": Decimal("0.00015"),
+    "HYPE-USDC": Decimal("0.0005"),
     "ETH-USDC": Decimal("0.004"),
     "BTC-USDC": Decimal("0.001"),
-    "GOLD-USDC": Decimal("0.0006"),
-    "ZEC-USDC": Decimal("0.002"),
+    "GOLD-USDC": Decimal("0.0005"),
+    "ZEC-USDC": Decimal("0.0005"),
 }
 ORDER_LIFETIME = 15
 POLL_INTERVAL = 0.20

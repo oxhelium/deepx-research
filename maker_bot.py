@@ -167,7 +167,8 @@ async def worker(symbol, cfg, chain, subaccount):
             )
             if not LIVE:
                 log_order(symbol, side, price, qty)
-                return
+                await asyncio.sleep(float(os.getenv("DRY_RUN_INTERVAL_SECONDS", "10")))
+                continue
 
             await oe.run_cycle(
                 chain=chain,
@@ -185,6 +186,32 @@ async def worker(symbol, cfg, chain, subaccount):
             log_error(symbol, f"{type(exc).__name__}: {exc}")
             await asyncio.sleep(0.5)
 
+
+async def _health_handler(reader, writer):
+    try:
+        await reader.readline()
+        while True:
+            line = await reader.readline()
+            if line in (b"\r\n", b"\n", b""):
+                break
+        body = b"DeepX Testnet Dry-run is running\n"
+        response = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode()
+            + b"Connection: close\r\n\r\n"
+            + body
+        )
+        writer.write(response)
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
 
 async def main():
     markets = load_markets()
@@ -227,9 +254,18 @@ async def main():
         )
         for symbol in SYMBOLS
     ]
+    port = int(os.getenv("PORT", "10000"))
+    server = await asyncio.start_server(
+        _health_handler, "0.0.0.0", port
+    )
+    print(f"HTTP health server listening on port {port}", flush=True)
+
     try:
-        await asyncio.gather(*tasks)
+        async with server:
+            await asyncio.gather(*tasks)
     finally:
+        server.close()
+        await server.wait_closed()
         for task in tasks:
             if not task.done():
                 task.cancel()
