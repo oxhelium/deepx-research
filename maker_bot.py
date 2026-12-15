@@ -1,0 +1,253 @@
+import asyncio
+import getpass
+import json
+import os
+import random
+from decimal import Decimal, ROUND_DOWN
+from pathlib import Path
+
+import deepx_sdk as dx
+from deepx_sdk.api import ApiClient
+
+import order_engine as oe
+from bot_log import order as log_order
+from bot_log import error as log_error
+
+BASE = Path(__file__).resolve().parent
+CONFIG = BASE / "market_config.json"
+
+# Only these four markets are enabled.
+SYMBOLS = ["SUI-USDC", "SOL-USDC", "DOGE-USDC", "HYPE-USDC", "ETH-USDC", "BTC-USDC", "GOLD-USDC", "ZEC-USDC"]
+
+SIDES = ["BUY"] * 4 + ["SELL"] * 4
+random.shuffle(SIDES)
+SIDE_BY_SYMBOL = dict(zip(SYMBOLS, SIDES))
+
+LIVE = os.getenv("ENABLE_TESTNET_ORDERS", "").strip() == "YES"
+
+
+def D(value):
+    return Decimal(str(value))
+
+
+def load_markets():
+    if not CONFIG.exists():
+        raise FileNotFoundError("market_config.json not found")
+
+    data = json.loads(CONFIG.read_text())
+    if isinstance(data, dict):
+        data = data.get("markets", data.get("data", []))
+
+    markets = {
+        row["symbol"]: row
+        for row in data
+        if isinstance(row, dict) and row.get("symbol")
+    }
+
+    for symbol in SYMBOLS:
+        if symbol not in markets:
+            raise RuntimeError(f"{symbol}: missing market config")
+        cfg = markets[symbol]
+        for key in ("market_id", "base_decimal", "tick_size", "step_size", "min_qty"):
+            if key not in cfg:
+                raise RuntimeError(f"{symbol}: missing {key}")
+        if cfg.get("precision_valid") is False:
+            raise RuntimeError(f"{symbol}: invalid precision config")
+        if D(cfg["tick_size"]) <= 0 or D(cfg["step_size"]) <= 0:
+            raise RuntimeError(f"{symbol}: invalid tick/step")
+    return markets
+
+
+def _get(obj, *names, default=None):
+    for name in names:
+        if isinstance(obj, dict) and name in obj:
+            return obj[name]
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    return default
+
+
+def _unwrap(value):
+    return getattr(value, "value", value)
+
+
+def _check_account_sync(chain, markets, subaccount):
+    market_ids = [int(markets[s]["market_id"]) for s in SYMBOLS]
+    pres = chain.perp_market.user_perp_positions(
+        user=subaccount, market_ids=market_ids
+    )
+    positions = _get(pres, "positions", "data", default=pres)
+    if isinstance(positions, dict):
+        positions = positions.get("positions", positions.get("data", [positions]))
+    if positions is None:
+        positions = []
+    if not isinstance(positions, (list, tuple)):
+        positions = [positions]
+
+    for p in positions:
+        raw = _get(p, "base_asset_amount", "size", "quantity", default=0)
+        try:
+            if int(_unwrap(raw)) != 0:
+                raise RuntimeError("Startup blocked: account has existing positions")
+        except (TypeError, ValueError):
+            continue
+
+    ores = chain.perp_market.user_active_orders(user=subaccount)
+    orders = _get(ores, "orders", "data", default=ores)
+    if isinstance(orders, dict):
+        orders = orders.get("orders", orders.get("data", [orders]))
+    if orders is None:
+        orders = []
+    if not isinstance(orders, (list, tuple)):
+        orders = [orders]
+    if orders:
+        raise RuntimeError("Startup blocked: account has existing orders")
+
+
+def parse_book(response):
+    data = _get(response, "data", default=response)
+    if isinstance(data, dict) and "data" in data:
+        data = data["data"]
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid orderbook response")
+
+    def side_prices(rows):
+        out = []
+        for row in rows or []:
+            if isinstance(row, dict):
+                value = row.get("price")
+            elif isinstance(row, (list, tuple)):
+                value = row[0]
+            else:
+                value = _get(row, "price")
+            if value is not None:
+                out.append(D(value))
+        return out
+
+    bids = side_prices(data.get("bids", []))
+    asks = side_prices(data.get("asks", []))
+    if not bids or not asks:
+        raise RuntimeError("Empty orderbook")
+    return bids, asks
+
+
+def get_book_function(market_api, symbol):
+    def get_book():
+        response = market_api.v1.perp.orderbook(symbol=symbol, limit=20)
+        return parse_book(response)
+    return get_book
+
+
+
+
+def make_intent(cfg, bids, asks, symbol):
+    side = SIDE_BY_SYMBOL[symbol]
+    target_usd = D(str(random.uniform(1550, 2000))).quantize(Decimal("0.01"))
+    price = oe.maker_price(
+        side, bids, asks, D(cfg["tick_size"]), symbol
+    )
+    step = D(cfg["step_size"])
+    qty = (target_usd / price / step).to_integral_value(
+        rounding=ROUND_DOWN
+    ) * step
+    if qty < D(cfg["min_qty"]):
+        raise RuntimeError("Generated quantity below minimum")
+    return side, target_usd, qty, price
+
+
+async def worker(symbol, cfg, chain, subaccount):
+    market_api = ApiClient(net="testnet")
+    get_book = get_book_function(market_api, symbol)
+
+    while True:
+        try:
+            bids, asks = await asyncio.to_thread(get_book)
+            side, target_usd, qty, price = make_intent(
+                cfg, bids, asks, symbol
+            )
+            if not LIVE:
+                log_order(symbol, side, price, qty)
+                return
+
+            await oe.run_cycle(
+                chain=chain,
+                subaccount=subaccount,
+                cfg=cfg,
+                get_book=get_book,
+                symbol=symbol,
+                target_usd=target_usd,
+                side=side,
+            )
+            # A fresh random side/notional is selected after a full close.
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_error(symbol, f"{type(exc).__name__}: {exc}")
+            await asyncio.sleep(0.5)
+
+
+async def main():
+    markets = load_markets()
+    chain = None
+    subaccount = None
+
+    if LIVE:
+        subaccount = input("Testnet subaccount: ").strip()
+        if not subaccount:
+            raise ValueError("Subaccount cannot be empty")
+        private_key = getpass.getpass("Testnet private key: ").strip()
+        if not private_key:
+            raise ValueError("Private key cannot be empty")
+        chain = dx.ChainClient(
+            net="testnet",
+            wait_for_finalized=False,
+            private_key=private_key,
+            subaccount=subaccount,
+        )
+        try:
+            await asyncio.to_thread(
+                _check_account_sync, chain, markets, subaccount
+            )
+        except Exception:
+            close = getattr(chain, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            raise
+        oe.start_writer()
+    else:
+        print("DRY-RUN: no private key and no order submission.")
+
+    tasks = [
+        asyncio.create_task(
+            worker(symbol, markets[symbol], chain, subaccount),
+            name=symbol,
+        )
+        for symbol in SYMBOLS
+    ]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await oe.stop_writer()
+        if chain is not None:
+            close = getattr(chain, "close", None)
+            if callable(close):
+                try:
+                    await asyncio.to_thread(close)
+                except Exception:
+                    pass
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        log_error("BOT", f"{type(exc).__name__}: {exc}")
