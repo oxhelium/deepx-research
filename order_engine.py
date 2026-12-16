@@ -157,8 +157,8 @@ def _extract_order_id(result):
     return str(unwrap(value))
 
 
-def _place_maker_sync(chain, market_id, side, qty, price, decimals, reduce_only):
-    raw_qty = raw_size(qty, decimals)
+def _place_maker_sync(chain, market_id, side, qty, price, decimals, reduce_only, raw_qty_override=None):
+    raw_qty = int(raw_qty_override) if raw_qty_override is not None else raw_size(qty, decimals)
     if raw_qty <= 0:
         raise ValueError("Invalid order quantity")
     result = chain.perp_market.place_perp_order_limit(
@@ -174,7 +174,8 @@ def _place_maker_sync(chain, market_id, side, qty, price, decimals, reduce_only)
 
 
 async def place_maker(
-    chain, market_id, side, qty, price, decimals, reduce_only=False
+    chain, market_id, side, qty, price, decimals, reduce_only=False,
+    raw_qty_override=None
 ):
     mid = int(market_id)
     gate = _ORDER_GATE.get(mid)
@@ -188,7 +189,7 @@ async def place_maker(
             async with gate:
                 return await _submit_write(
                     mid, 0, _place_maker_sync,
-                    chain, mid, side, qty, price, decimals, True
+                    chain, mid, side, qty, price, decimals, True, raw_qty_override
                 )
         finally:
             pending.clear()
@@ -409,16 +410,32 @@ async def close_position(
         close_side = "SELL" if state["is_long"] else "BUY"
         bids, asks = await asyncio.to_thread(get_book)
         price = maker_price(close_side, bids, asks, tick, symbol)
-        qty = snap_qty(state["quantity"], step)
-        if qty <= 0:
+        step_raw = raw_size(step, decimals)
+        if step_raw <= 0:
+            raise RuntimeError("Invalid raw step size")
+        close_raw = (int(state["quantity_raw"]) // step_raw) * step_raw
+        qty = human_size(close_raw, decimals)
+        if close_raw <= 0 or qty <= 0:
             raise RuntimeError("Close quantity rounded to zero")
 
         # Close submission has highest priority and happens BEFORE cancelling
         # the opening remainder or servicing another coin's new opening order.
-        order_id = await place_maker(
-            chain, market_id, close_side, qty, price, decimals,
-            reduce_only=True
-        )
+        try:
+            order_id = await place_maker(
+                chain, market_id, close_side, qty, price, decimals,
+                reduce_only=True, raw_qty_override=close_raw
+            )
+        except Exception as exc:
+            if "InvalidReduceOnlySize" not in str(exc):
+                raise
+
+            log_error(
+                symbol,
+                "Reduce-only size rejected; refreshing position before retry"
+            )
+            await asyncio.sleep(POLL_INTERVAL)
+            continue
+
         log_close(symbol, close_side, price, qty)
 
         if not opening_cancelled:
