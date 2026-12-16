@@ -18,13 +18,11 @@ ORDER_LIFETIME = 15
 POLL_INTERVAL = 0.20
 CANCEL_CONFIRM_SECONDS = 4
 
-# A single writer protects the shared account nonce. Priority 0 = close
-# placement/cancellation, 5 = opening cancellation, 10 = new opening.
-_WRITE_QUEUE = None
-_WRITER_TASK = None
+# Independent signed-transaction writer and priority gate per market.
+_WRITERS = {}
+_ORDER_GATE = {}
+_CLOSE_PENDING = {}
 _WRITE_SEQUENCE = itertools.count()
-_ORDER_GATE = None
-_CLOSE_PENDING = None
 
 
 def D(value):
@@ -44,29 +42,37 @@ def unwrap(value):
     return getattr(value, "value", value)
 
 
-def start_writer():
-    global _WRITE_QUEUE, _WRITER_TASK, _ORDER_GATE, _CLOSE_PENDING
-    if _WRITE_QUEUE is None:
-        _WRITE_QUEUE = asyncio.PriorityQueue()
-    if _ORDER_GATE is None:
-        _ORDER_GATE = asyncio.Lock()
-    if _CLOSE_PENDING is None:
-        _CLOSE_PENDING = asyncio.Event()
-    if _WRITER_TASK is None or _WRITER_TASK.done():
-        _WRITER_TASK = asyncio.create_task(_writer_loop(), name="deepx-signed-writer")
+def start_writer(market_ids):
+    for market_id in market_ids:
+        mid = int(market_id)
+        if mid not in _WRITERS:
+            _WRITERS[mid] = {"queue": asyncio.PriorityQueue(), "task": None}
+            _ORDER_GATE[mid] = asyncio.Lock()
+            _CLOSE_PENDING[mid] = asyncio.Event()
+        task = _WRITERS[mid].get("task")
+        if task is None or task.done():
+            _WRITERS[mid]["task"] = asyncio.create_task(
+                _writer_loop(mid, _WRITERS[mid]["queue"]),
+                name=f"deepx-writer-{mid}",
+            )
 
 
 async def stop_writer():
-    global _WRITER_TASK
-    if _WRITER_TASK is not None:
-        _WRITER_TASK.cancel()
-        await asyncio.gather(_WRITER_TASK, return_exceptions=True)
-        _WRITER_TASK = None
+    tasks = []
+    for state in _WRITERS.values():
+        task = state.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+            tasks.append(task)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for state in _WRITERS.values():
+        state["task"] = None
 
 
-async def _writer_loop():
+async def _writer_loop(market_id, queue):
     while True:
-        priority, sequence, fn, args, future = await _WRITE_QUEUE.get()
+        priority, sequence, fn, args, future = await queue.get()
         try:
             if future.cancelled():
                 continue
@@ -77,15 +83,17 @@ async def _writer_loop():
             if not future.done():
                 future.set_exception(exc)
         finally:
-            _WRITE_QUEUE.task_done()
+            queue.task_done()
 
 
-async def _submit_write(priority, fn, *args):
-    if _WRITE_QUEUE is None:
-        raise RuntimeError("Signed transaction writer is not running")
+async def _submit_write(market_id, priority, fn, *args):
+    mid = int(market_id)
+    state = _WRITERS.get(mid)
+    if state is None:
+        raise RuntimeError(f"Writer is not running for market_id={mid}")
     loop = asyncio.get_running_loop()
     future = loop.create_future()
-    _WRITE_QUEUE.put_nowait(
+    state["queue"].put_nowait(
         (priority, next(_WRITE_SEQUENCE), fn, args, future)
     )
     return await future
@@ -168,34 +176,33 @@ def _place_maker_sync(chain, market_id, side, qty, price, decimals, reduce_only)
 async def place_maker(
     chain, market_id, side, qty, price, decimals, reduce_only=False
 ):
-    if _ORDER_GATE is None or _CLOSE_PENDING is None:
-        raise RuntimeError("Order priority gate is not initialized")
+    mid = int(market_id)
+    gate = _ORDER_GATE.get(mid)
+    pending = _CLOSE_PENDING.get(mid)
+    if gate is None or pending is None:
+        raise RuntimeError(f"Order gate is not initialized for market_id={mid}")
 
     if reduce_only:
-        # Stop new opening submissions while this close is being submitted.
-        _CLOSE_PENDING.set()
+        pending.set()
         try:
-            async with _ORDER_GATE:
+            async with gate:
                 return await _submit_write(
-                    0, _place_maker_sync,
-                    chain, market_id, side, qty, price, decimals, True
+                    mid, 0, _place_maker_sync,
+                    chain, mid, side, qty, price, decimals, True
                 )
         finally:
-            _CLOSE_PENDING.clear()
+            pending.clear()
 
     while True:
-        if _CLOSE_PENDING.is_set():
+        if pending.is_set():
             await asyncio.sleep(0.02)
             continue
-
-        async with _ORDER_GATE:
-            # Recheck after acquiring the gate to avoid racing a close.
-            if _CLOSE_PENDING.is_set():
+        async with gate:
+            if pending.is_set():
                 continue
-
             return await _submit_write(
-                10, _place_maker_sync,
-                chain, market_id, side, qty, price, decimals, False
+                mid, 10, _place_maker_sync,
+                chain, mid, side, qty, price, decimals, False
             )
 
 
@@ -206,18 +213,24 @@ def _cancel_sync(chain, market_id, order_id):
 
 
 async def cancel_maker(chain, market_id, order_id, close_order=False):
+    mid = int(market_id)
+    gate = _ORDER_GATE.get(mid)
+    pending = _CLOSE_PENDING.get(mid)
+    if gate is None or pending is None:
+        raise RuntimeError(f"Order gate is not initialized for market_id={mid}")
+
     if close_order:
-        _CLOSE_PENDING.set()
+        pending.set()
         try:
-            async with _ORDER_GATE:
+            async with gate:
                 return await _submit_write(
-                    0, _cancel_sync, chain, market_id, order_id
+                    mid, 0, _cancel_sync, chain, mid, order_id
                 )
         finally:
-            _CLOSE_PENDING.clear()
+            pending.clear()
 
     return await _submit_write(
-        5, _cancel_sync, chain, market_id, order_id
+        mid, 5, _cancel_sync, chain, mid, order_id
     )
 
 

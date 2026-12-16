@@ -503,8 +503,9 @@ async def startup_recovery(chain, markets, subaccount):
 async def main():
     _install_dashboard_log_capture()
     markets = load_markets()
-    chain = None
+    chain_clients = {}
     subaccount = None
+    writer_started = False
 
     if LIVE:
         subaccount = os.getenv("TESTNET_SUBACCOUNT", "").strip()
@@ -513,34 +514,54 @@ async def main():
             raise ValueError("TESTNET_SUBACCOUNT environment variable is required")
         if not private_key:
             raise ValueError("TESTNET_PRIVATE_KEY environment variable is required")
-        chain = dx.ChainClient(
-            net="testnet",
-            wait_for_finalized=False,
-            private_key=private_key,
-            subaccount=subaccount,
-        )
-        oe.start_writer()
+
         try:
-            await startup_recovery(chain, markets, subaccount)
+            # One independent ChainClient per assigned market.
+            for symbol in SYMBOLS:
+                chain_clients[symbol] = dx.ChainClient(
+                    net="testnet",
+                    wait_for_finalized=False,
+                    private_key=private_key,
+                    subaccount=subaccount,
+                )
+
+            market_ids = [
+                int(markets[symbol]["market_id"]) for symbol in SYMBOLS
+            ]
+            oe.start_writer(market_ids)
+            writer_started = True
+
+            # Recovery completes before any strategy worker starts.
+            await startup_recovery(
+                chain_clients[SYMBOLS[0]], markets, subaccount
+            )
         except Exception:
-            await oe.stop_writer()
-            close = getattr(chain, "close", None)
-            if callable(close):
-                try:
-                    await asyncio.to_thread(close)
-                except Exception:
-                    pass
+            if writer_started:
+                await oe.stop_writer()
+            for client in chain_clients.values():
+                close = getattr(client, "close", None)
+                if callable(close):
+                    try:
+                        await asyncio.to_thread(close)
+                    except Exception:
+                        pass
             raise
     else:
         print("DRY-RUN: no private key and no order submission.")
 
     tasks = [
         asyncio.create_task(
-            worker(symbol, markets[symbol], chain, subaccount),
+            worker(
+                symbol,
+                markets[symbol],
+                chain_clients.get(symbol),
+                subaccount,
+            ),
             name=symbol,
         )
         for symbol in SYMBOLS
     ]
+
     port = int(os.getenv("PORT", "10000"))
     server = await asyncio.start_server(
         _health_handler, "0.0.0.0", port
@@ -557,9 +578,12 @@ async def main():
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await oe.stop_writer()
-        if chain is not None:
-            close = getattr(chain, "close", None)
+
+        if writer_started:
+            await oe.stop_writer()
+
+        for client in chain_clients.values():
+            close = getattr(client, "close", None)
             if callable(close):
                 try:
                     await asyncio.to_thread(close)
