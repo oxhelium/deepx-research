@@ -1,6 +1,8 @@
 app = "deepx-research"
 primary_region = "iad"
 
+[build]
+
 [http_service]
   internal_port = 10000
   force_https = true
@@ -15,3 +17,8 @@ primary_region = "iad"
     grace_period = "15s"
     method = "GET"
     path = "/health"
+
+[[vm]]
+  memory = "1gb"
+  cpu_kind = "shared"
+  cpus = 1
