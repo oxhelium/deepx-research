@@ -254,8 +254,14 @@ font-weight:900;letter-spacing:-3px;background:linear-gradient(90deg,#fff,#9dbaf
 .loghead{padding:16px 20px;border-bottom:1px solid #263653;display:flex;justify-content:space-between;gap:10px;align-items:center}
 .live{color:#4ce6ad;font-size:12px;font-weight:800}
 #logs{padding:10px 18px;max-height:480px;overflow:auto}
-.entry{padding:11px 4px;border-bottom:1px solid #1b2940;font:12px/1.6 ui-monospace,monospace;color:#c8d5ed;overflow-wrap:anywhere}
-.entry:last-child{border:0}
+.entry{padding:12px 14px;margin:7px 0;border:1px solid #263653;border-left:4px solid #718096;border-radius:9px;background:#111b2d;font:12px/1.7 ui-monospace,monospace;overflow-wrap:anywhere;transition:background .2s,border-color .2s}
+.entry:hover{background:#1a2942}
+.entry.buy{color:#55efad;border-color:#176b50;border-left-color:#32e6a1;background:linear-gradient(90deg,#10352855,#111b2d 75%)}
+.entry.sell{color:#ff858e;border-color:#783b4b;border-left-color:#ff5968;background:linear-gradient(90deg,#451b2a66,#111b2d 75%)}
+.entry.error{color:#ff858e;border-color:#a52c43;border-left-color:#ff334f;background:#381725}
+.entry.warning{color:#ffd477;border-color:#80602b;border-left-color:#ffbd4a;background:#302717}
+.entry.info{color:#9fc5ff;border-color:#294c7c;border-left-color:#579aff}
+.entry:last-child{margin-bottom:0}
 .empty{color:#8192b3;padding:25px 5px;text-align:center}
 footer{position:fixed;bottom:0;left:0;width:100%;overflow:hidden;
 background:linear-gradient(90deg,#172b55,#263d78,#172b55);
@@ -315,9 +321,22 @@ async function refresh(){
   box.replaceChildren();
   if(!d.logs.length){box.innerHTML='<div class="empty">No log entries yet.</div>';return;}
   d.logs.slice().reverse().forEach(line=>{
+   const clean=String(line).replace(/\\x1B\\[[0-?]*[ -/]*[@-~]/g,'').trim();
+   const upper=clean.toUpperCase();
    const el=document.createElement('div');
    el.className='entry';
-   el.textContent=line;
+   if(/\\bERROR\\b|\\bEXCEPTION\\b|\\bFAILED\\b|\\bTRACEBACK\\b/.test(upper)){
+    el.classList.add('error');
+   }else if(/\\bWARNING\\b|\\bRETRY\\b|\\bCANCEL/.test(upper)){
+    el.classList.add('warning');
+   }else if(/\\bSELL\\b/.test(upper)){
+    el.classList.add('sell');
+   }else if(/\\bBUY\\b/.test(upper)){
+    el.classList.add('buy');
+   }else{
+    el.classList.add('info');
+   }
+   el.textContent=clean;
    box.appendChild(el);
   });
  }catch(e){
