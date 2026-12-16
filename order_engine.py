@@ -332,6 +332,24 @@ def _active_order_ids_sync(chain, subaccount):
     return ids
 
 
+def _active_orders_sync(chain, subaccount):
+    result = chain.perp_market.user_active_orders(user=subaccount)
+    rows = field(result, "orders", "data", default=result)
+    if isinstance(rows, dict):
+        rows = rows.get("orders", rows.get("data", [rows]))
+    if rows is None:
+        return []
+    if not isinstance(rows, (list, tuple)):
+        rows = [rows]
+    return list(rows)
+
+
+async def active_orders(chain, subaccount):
+    return await asyncio.to_thread(
+        _active_orders_sync, chain, subaccount
+    )
+
+
 async def active_order_ids(chain, subaccount):
     return await asyncio.to_thread(_active_order_ids_sync, chain, subaccount)
 
