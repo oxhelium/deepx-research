@@ -1,3 +1,6 @@
+import threading
+import sys
+import collections
 import asyncio
 import json
 import os
@@ -184,22 +187,184 @@ async def worker(symbol, cfg, chain, subaccount):
             await asyncio.sleep(0.5)
 
 
+
+_DASHBOARD_LOGS = collections.deque(maxlen=300)
+_DASHBOARD_LOCK = threading.Lock()
+
+
+class _DashboardLogCapture:
+    def __init__(self, original):
+        self.original = original
+        self.pending = ""
+
+    def write(self, data):
+        result = self.original.write(data)
+        if data:
+            self.pending += str(data)
+            while "\n" in self.pending:
+                line, self.pending = self.pending.split("\n", 1)
+                with _DASHBOARD_LOCK:
+                    _DASHBOARD_LOGS.append(line.rstrip())
+        return result
+
+    def flush(self):
+        return self.original.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+
+def _install_dashboard_log_capture():
+    if not isinstance(sys.stdout, _DashboardLogCapture):
+        sys.stdout = _DashboardLogCapture(sys.stdout)
+    if not isinstance(sys.stderr, _DashboardLogCapture):
+        sys.stderr = _DashboardLogCapture(sys.stderr)
+
+
+_DASHBOARD_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#080d1b">
+<title>Jojo Automated Bot</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#080d1b;color:#edf2ff;font-family:Inter,system-ui,Arial,sans-serif}
+main{max-width:1200px;margin:auto;padding:28px 20px 100px}
+.hero{padding:42px 30px;border:1px solid #26385b;border-radius:25px;
+background:radial-gradient(ellipse at 80% 0%,#263d78 0,transparent 48%),linear-gradient(130deg,#111d38,#101326);
+box-shadow:0 20px 70px #0007}
+.eyebrow{color:#8daeff;font-size:12px;letter-spacing:4px;font-weight:800}
+h1{font-size:clamp(38px,8vw,76px);line-height:1.05;margin:15px 0 12px;
+font-weight:900;letter-spacing:-3px;background:linear-gradient(90deg,#fff,#9dbaff);
+-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{color:#a9b8d7;font-size:15px}
+.pills{display:flex;gap:10px;flex-wrap:wrap;margin-top:25px}
+.pill{padding:9px 14px;border:1px solid #34466b;border-radius:30px;background:#172441;color:#dce7ff;font-size:12px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#32e6a1;margin-right:7px;box-shadow:0 0 12px #32e6a1}
+.section{margin:30px 0 14px;font-size:19px;font-weight:800}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:15px}
+.card{background:linear-gradient(145deg,#141f37,#101729);border:1px solid #253653;border-radius:18px;padding:21px;box-shadow:0 10px 30px #0003}
+.card small{color:#8fa2c6;font-size:11px;letter-spacing:1.5px}
+.value{font-size:25px;font-weight:850;margin:10px 0 5px}
+.muted{color:#91a2c2;font-size:13px}
+.symbol{font-size:18px;font-weight:800}
+.logs{background:#080f1d;border:1px solid #263653;border-radius:18px;overflow:hidden}
+.loghead{padding:16px 20px;border-bottom:1px solid #263653;display:flex;justify-content:space-between;gap:10px;align-items:center}
+.live{color:#4ce6ad;font-size:12px;font-weight:800}
+#logs{padding:10px 18px;max-height:480px;overflow:auto}
+.entry{padding:11px 4px;border-bottom:1px solid #1b2940;font:12px/1.6 ui-monospace,monospace;color:#c8d5ed;overflow-wrap:anywhere}
+.entry:last-child{border:0}
+.empty{color:#8192b3;padding:25px 5px;text-align:center}
+footer{position:fixed;bottom:0;left:0;width:100%;overflow:hidden;
+background:linear-gradient(90deg,#172b55,#263d78,#172b55);
+border-top:1px solid #6688ce;padding:13px 0;white-space:nowrap}
+.marquee{display:inline-block;padding-left:100%;animation:scroll 18s linear infinite;
+font-weight:800;font-size:16px;color:#fff;letter-spacing:1px}
+@keyframes scroll{to{transform:translateX(-100%)}}
+@media(max-width:600px){main{padding:15px 12px 85px}.hero{padding:30px 20px}h1{letter-spacing:-2px}}
+</style>
+</head>
+<body>
+<main>
+<section class="hero">
+<div class="eyebrow">AUTOMATED TRADING SYSTEM · TESTNET</div>
+<h1>Jojo Automated Bot</h1>
+<div class="sub">Intelligent execution · Maker-only trading · Live activity monitor</div>
+<div class="pills">
+<span class="pill"><i class="dot"></i><span id="status">CONNECTING</span></span>
+<span class="pill">NETWORK: DEEPX TESTNET</span>
+<span class="pill" id="mode">MODE: --</span>
+</div>
+</section>
+
+<div class="section">System Overview</div>
+<section class="grid">
+<div class="card"><small>BOT STATUS</small><div class="value" id="botstatus">Connecting...</div><div class="muted">Application health</div></div>
+<div class="card"><small>TRADING MODE</small><div class="value" id="tradingmode">--</div><div class="muted">Testnet environment</div></div>
+<div class="card"><small>LIVE LOG BUFFER</small><div class="value" id="logcount">0</div><div class="muted">Recent activity entries</div></div>
+</section>
+
+<div class="section">Assigned Markets</div>
+<section class="grid">
+<div class="card"><div class="symbol">SOL-USDC</div><div class="value">BUY</div><div class="muted">Configured opening direction</div></div>
+<div class="card"><div class="symbol">HYPE-USDC</div><div class="value">BUY</div><div class="muted">Configured opening direction</div></div>
+<div class="card"><div class="symbol">SUI-USDC</div><div class="value">SELL</div><div class="muted">Configured opening direction</div></div>
+</section>
+
+<div class="section">Live Activity Logs</div>
+<section class="logs">
+<div class="loghead"><strong>Bot Event Stream</strong><span class="live">● LIVE UPDATES</span></div>
+<div id="logs"><div class="empty">Waiting for bot logs...</div></div>
+</section>
+</main>
+<footer><div class="marquee">প্রোগ্রামিং মোঃ সাদেকুল ইসলাম</div></footer>
+<script>
+async function refresh(){
+ try{
+  const r=await fetch('/api/logs',{cache:'no-store'});
+  if(!r.ok)throw Error('API unavailable');
+  const d=await r.json();
+  document.getElementById('status').textContent='ONLINE';
+  document.getElementById('botstatus').textContent='RUNNING';
+  document.getElementById('tradingmode').textContent=d.mode;
+  document.getElementById('mode').textContent='MODE: '+d.mode;
+  document.getElementById('logcount').textContent=d.logs.length;
+  const box=document.getElementById('logs');
+  box.replaceChildren();
+  if(!d.logs.length){box.innerHTML='<div class="empty">No log entries yet.</div>';return;}
+  d.logs.slice().reverse().forEach(line=>{
+   const el=document.createElement('div');
+   el.className='entry';
+   el.textContent=line;
+   box.appendChild(el);
+  });
+ }catch(e){
+  document.getElementById('status').textContent='RECONNECTING';
+  document.getElementById('botstatus').textContent='WAITING';
+ }
+}
+refresh();
+setInterval(refresh,2000);
+</script>
+</body>
+</html>"""
+
+
 async def _health_handler(reader, writer):
     try:
-        await reader.readline()
-        while True:
-            line = await reader.readline()
-            if line in (b"\r\n", b"\n", b""):
-                break
-        body = b"DeepX Testnet Dry-run is running\n"
-        response = (
+        request = await reader.readuntil(b"\r\n\r\n")
+        first = request.split(b"\r\n", 1)[0].decode("latin1", "replace")
+        parts = first.split()
+        path = parts[1].split("?", 1)[0] if len(parts) > 1 else "/"
+
+        if path == "/api/logs":
+            with _DASHBOARD_LOCK:
+                logs = list(_DASHBOARD_LOGS)
+            mode = "LIVE" if os.getenv(
+                "ENABLE_TESTNET_ORDERS", ""
+            ).strip() == "YES" else "DRY RUN"
+            body = json.dumps(
+                {"status": "running", "mode": mode, "logs": logs},
+                ensure_ascii=False
+            ).encode("utf-8")
+            content_type = "application/json; charset=utf-8"
+        elif path == "/health":
+            body = b"OK\n"
+            content_type = "text/plain; charset=utf-8"
+        else:
+            body = _DASHBOARD_HTML.encode("utf-8")
+            content_type = "text/html; charset=utf-8"
+
+        header = (
             b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: text/plain; charset=utf-8\r\n"
+            + f"Content-Type: {content_type}\r\n".encode()
             + f"Content-Length: {len(body)}\r\n".encode()
+            + b"Cache-Control: no-store\r\n"
             + b"Connection: close\r\n\r\n"
-            + body
         )
-        writer.write(response)
+        writer.write(header + body)
         await writer.drain()
     except Exception:
         pass
@@ -210,137 +375,9 @@ async def _health_handler(reader, writer):
         except Exception:
             pass
 
-async def startup_recovery(chain, markets, subaccount):
-    market_ids = {
-        symbol: int(markets[symbol]["market_id"])
-        for symbol in SYMBOLS
-    }
-    assigned_ids = set(market_ids.values())
-
-    market_api = ApiClient(net="testnet")
-    book_functions = {
-        symbol: get_book_function(market_api, symbol)
-        for symbol in SYMBOLS
-    }
-
-    log_error("RECOVERY", "Taking responsibility for assigned markets")
-
-    while True:
-        # Cancel every old order in assigned markets only.
-        orders = await oe.active_orders(chain, subaccount)
-        targets = []
-
-        for item in orders:
-            mid = oe.field(item, "market_id", default=None)
-            oid = oe.field(item, "order_id", default=None)
-            if mid is None or oid is None:
-                raise RuntimeError(
-                    "Recovery cannot identify an active order safely"
-                )
-            mid = int(oe.unwrap(mid))
-            oid = str(oe.unwrap(oid))
-            if mid in assigned_ids:
-                targets.append((mid, oid))
-
-        for mid, oid in targets:
-            try:
-                await oe.cancel_maker(
-                    chain, mid, oid, close_order=False
-                )
-            except Exception as exc:
-                log_error("RECOVERY", f"Cancel {mid}/{oid}: {exc}")
-
-        # Confirm that no assigned-market order remains.
-        deadline = asyncio.get_running_loop().time() + 4
-        remaining = True
-
-        while asyncio.get_running_loop().time() < deadline:
-            current = await oe.active_orders(chain, subaccount)
-            remaining = any(
-                int(oe.unwrap(oe.field(x, "market_id", default=-1)))
-                in assigned_ids
-                for x in current
-            )
-            if not remaining:
-                break
-            await asyncio.sleep(0.2)
-
-        if remaining:
-            log_error(
-                "RECOVERY",
-                "Old orders still active; retrying cancellation"
-            )
-            await asyncio.sleep(0.5)
-            continue
-
-        # Close existing positions one market at a time.
-        retry = False
-
-        for symbol in SYMBOLS:
-            cfg = markets[symbol]
-            state = await oe.get_position(
-                chain, subaccount, market_ids[symbol],
-                int(cfg["base_decimal"])
-            )
-
-            if state["quantity_raw"] <= 0:
-                continue
-
-            retry = True
-            log_error(
-                "RECOVERY",
-                f"{symbol}: existing position found; closing"
-            )
-
-            try:
-                await oe.close_position(
-                    chain=chain,
-                    subaccount=subaccount,
-                    cfg=cfg,
-                    get_book=book_functions[symbol],
-                    symbol=symbol,
-                )
-            except Exception as exc:
-                log_error(
-                    "RECOVERY",
-                    f"{symbol} close attempt failed: {exc}"
-                )
-                await asyncio.sleep(1)
-                break
-
-        if retry:
-            # Recheck orders and positions on the next pass.
-            continue
-
-        # Final verification before normal workers are allowed.
-        final_orders = await oe.active_orders(chain, subaccount)
-        if any(
-            int(oe.unwrap(oe.field(x, "market_id", default=-1)))
-            in assigned_ids
-            for x in final_orders
-        ):
-            await asyncio.sleep(0.5)
-            continue
-
-        all_flat = True
-        for symbol in SYMBOLS:
-            state = await oe.get_position(
-                chain, subaccount, market_ids[symbol],
-                int(markets[symbol]["base_decimal"])
-            )
-            if state["quantity_raw"] > 0:
-                all_flat = False
-                break
-
-        if all_flat:
-            log_error(
-                "RECOVERY",
-                "All assigned markets verified clear; starting workers"
-            )
-            return
-
 
 async def main():
+    _install_dashboard_log_capture()
     markets = load_markets()
     chain = None
     subaccount = None
