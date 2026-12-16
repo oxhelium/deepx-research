@@ -376,6 +376,130 @@ async def _health_handler(reader, writer):
             pass
 
 
+
+
+async def startup_recovery(chain, markets, subaccount):
+    market_ids = {
+        symbol: int(markets[symbol]["market_id"])
+        for symbol in SYMBOLS
+    }
+    assigned_ids = set(market_ids.values())
+
+    market_api = ApiClient(net="testnet")
+    book_functions = {
+        symbol: get_book_function(market_api, symbol)
+        for symbol in SYMBOLS
+    }
+
+    log_error("RECOVERY", "Taking responsibility for assigned markets")
+
+    while True:
+        orders = await oe.active_orders(chain, subaccount)
+        targets = []
+
+        for item in orders:
+            mid = oe.field(item, "market_id", default=None)
+            oid = oe.field(item, "order_id", default=None)
+            if mid is None or oid is None:
+                raise RuntimeError(
+                    "Recovery cannot identify an active order safely"
+                )
+            mid = int(oe.unwrap(mid))
+            oid = str(oe.unwrap(oid))
+            if mid in assigned_ids:
+                targets.append((mid, oid))
+
+        for mid, oid in targets:
+            try:
+                await oe.cancel_maker(
+                    chain, mid, oid, close_order=False
+                )
+            except Exception as exc:
+                log_error("RECOVERY", f"Cancel {mid}/{oid}: {exc}")
+
+        deadline = asyncio.get_running_loop().time() + 4
+        remaining = True
+
+        while asyncio.get_running_loop().time() < deadline:
+            current = await oe.active_orders(chain, subaccount)
+            remaining = any(
+                int(oe.unwrap(oe.field(x, "market_id", default=-1)))
+                in assigned_ids
+                for x in current
+            )
+            if not remaining:
+                break
+            await asyncio.sleep(0.2)
+
+        if remaining:
+            log_error(
+                "RECOVERY",
+                "Old orders still active; retrying cancellation"
+            )
+            await asyncio.sleep(0.5)
+            continue
+
+        retry = False
+        for symbol in SYMBOLS:
+            cfg = markets[symbol]
+            state = await oe.get_position(
+                chain, subaccount, market_ids[symbol],
+                int(cfg["base_decimal"])
+            )
+            if state["quantity_raw"] <= 0:
+                continue
+
+            retry = True
+            log_error(
+                "RECOVERY",
+                f"{symbol}: existing position found; closing"
+            )
+            try:
+                await oe.close_position(
+                    chain=chain,
+                    subaccount=subaccount,
+                    cfg=cfg,
+                    get_book=book_functions[symbol],
+                    symbol=symbol,
+                )
+            except Exception as exc:
+                log_error(
+                    "RECOVERY",
+                    f"{symbol} close attempt failed: {exc}"
+                )
+                await asyncio.sleep(1)
+                break
+
+        if retry:
+            continue
+
+        final_orders = await oe.active_orders(chain, subaccount)
+        if any(
+            int(oe.unwrap(oe.field(x, "market_id", default=-1)))
+            in assigned_ids
+            for x in final_orders
+        ):
+            await asyncio.sleep(0.5)
+            continue
+
+        all_flat = True
+        for symbol in SYMBOLS:
+            state = await oe.get_position(
+                chain, subaccount, market_ids[symbol],
+                int(markets[symbol]["base_decimal"])
+            )
+            if state["quantity_raw"] > 0:
+                all_flat = False
+                break
+
+        if all_flat:
+            log_error(
+                "RECOVERY",
+                "All assigned markets verified clear; starting workers"
+            )
+            return
+
+
 async def main():
     _install_dashboard_log_capture()
     markets = load_markets()
