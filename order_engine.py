@@ -1,563 +1,614 @@
+from __future__ import annotations
+
 import asyncio
-import itertools
-import time
-from decimal import Decimal, ROUND_DOWN, ROUND_UP
+import importlib
+import os
+import re
+import shlex
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal, ROUND_DOWN
+from pathlib import Path
+from typing import Any, Dict, Optional, Set, Tuple
 
-from bot_log import order as log_order
-from bot_log import position as log_position
-from bot_log import close as log_close
-from bot_log import error as log_error
 
-PRICE_SCALE = Decimal("1000000")
-PCT_BY_SYMBOL = {
-    "SOL-USDC": Decimal("0.00015"),
-    "HYPE-USDC": Decimal("0.00015"),
-    "SUI-USDC": Decimal("0.00015"),
+DEFAULT_SYMBOLS: tuple[str, ...] = (
+    "DOGE",
+    "SUI",
+    "HYPE",
+    "SOL",
+    "BTC",
+    "ETH",
+    "ZEC",
+    "GOLD",
+)
+
+SUPPORTED_SYMBOLS: Set[str] = {
+    "DOGE",
+    "SUI",
+    "HYPE",
+    "SOL",
+    "BTC",
+    "ETH",
+    "ZEC",
+    "GOLD",
 }
-ORDER_LIFETIME = 15
-POLL_INTERVAL = 0.20
-CANCEL_CONFIRM_SECONDS = 4
 
-# Independent signed-transaction writer and priority gate per market.
-_WRITERS = {}
-_ORDER_GATE = {}
-_CLOSE_PENDING = {}
-_WRITE_SEQUENCE = itertools.count()
-
-
-def D(value):
-    return Decimal(str(value))
+MARKET_ID_MAP: Dict[str, int] = {
+    "BTC": 2,
+    "ETH": 3,
+    "SOL": 4,
+    "DOGE": 6,
+    "HYPE": 7,
+    "ZEC": 8,
+    "SUI": 9,
+    "GOLD": 10,
+}
 
 
-def field(obj, *names, default=None):
-    for name in names:
-        if isinstance(obj, dict) and name in obj:
-            return obj[name]
-        if hasattr(obj, name):
-            return getattr(obj, name)
-    return default
+def _now_str() -> str:
+    return datetime.now().strftime("%H:%M:%S")
 
 
-def unwrap(value):
-    return getattr(value, "value", value)
+def _short_err(exc: Exception) -> str:
+    raw = " ".join(str(exc).splitlines()).strip()
+    if not raw:
+        return exc.__class__.__name__
+    m = re.search(r"(chain error\s+\S+\s*\([^)]+\))", raw, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    head = raw.split(":", 1)[0].strip()
+    return head[:62].rstrip() + "..." if len(head) > 65 else head
 
 
-def start_writer(market_ids):
-    for market_id in market_ids:
-        mid = int(market_id)
-        if mid not in _WRITERS:
-            _WRITERS[mid] = {"queue": asyncio.PriorityQueue(), "task": None}
-            _ORDER_GATE[mid] = asyncio.Lock()
-            _CLOSE_PENDING[mid] = asyncio.Event()
-        task = _WRITERS[mid].get("task")
-        if task is None or task.done():
-            _WRITERS[mid]["task"] = asyncio.create_task(
-                _writer_loop(mid, _WRITERS[mid]["queue"]),
-                name=f"deepx-writer-{mid}",
+def _load_dotenv_if_present() -> None:
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip("'").strip('"')
+        if k and v and k not in os.environ:
+            os.environ[k] = v
+
+
+def _load_sdk_components() -> tuple[Any, Any, Any, Any, Any]:
+    here = Path(__file__).resolve().parent
+    search_paths = [
+        str(here),
+        str(here / "deepx-python-sdk" / "src"),
+        str(here / "deepx-python-sdk"),
+        str(here.parent / "deepx-python-sdk" / "src"),
+        str(here.parent / "deepx-python-sdk"),
+        str(here.parent / "deepx-research" / "deepx-python-sdk" / "src"),
+        str(here.parent / "deepx-research" / "deepx-python-sdk"),
+        str(here.parent / "deepx_research" / "deepx-python-sdk" / "src"),
+        str(here.parent / "deepx_research" / "deepx-python-sdk"),
+        "/data/data/com.termux/files/home/deepx-python-sdk/src",
+        "/data/data/com.termux/files/home/deepx-python-sdk",
+    ]
+    for p in reversed(search_paths):
+        if Path(p).exists() and p not in sys.path:
+            sys.path.insert(0, p)
+
+    for base in ("", "deepx_sdk.", "deepx.", "sdk."):
+        try:
+            client_mod = importlib.import_module(f"{base}client")
+            units_mod = importlib.import_module(f"{base}units")
+            return (
+                client_mod.ChainClient,
+                units_mod.from_base_unit,
+                units_mod.from_quote_unit,
+                units_mod.to_base_unit,
+                units_mod.to_quote_unit,
             )
+        except ImportError:
+            continue
+
+    raise ImportError("DeepX SDK পাওয়া যায়নি। deepx-python-sdk পাথ বা ফোল্ডার চেক করুন।")
 
 
-async def stop_writer():
-    tasks = []
-    for state in _WRITERS.values():
-        task = state.get("task")
+_load_dotenv_if_present()
+ChainClient, from_base_unit, from_quote_unit, to_base_unit, to_quote_unit = _load_sdk_components()
+
+
+@dataclass
+class BotConfig:
+    substrate_ws: str = field(default_factory=lambda: os.getenv("SUBSTRATE_WS", os.getenv("WS_URL", "")))
+    evm_rpc_url: str = field(default_factory=lambda: os.getenv("EVM_RPC_URL", os.getenv("RPC_URL", "")))
+    private_key: str = field(default_factory=lambda: os.getenv("PRIVATE_KEY", ""))
+    subaccount: str = field(default_factory=lambda: os.getenv("SUBACCOUNT", os.getenv("SUBACCOUNT_ADDRESS", "")))
+    net: Optional[str] = field(default_factory=lambda: os.getenv("NET") or None)
+    min_notional_usdc: Decimal = field(default_factory=lambda: Decimal(os.getenv("MIN_NOTIONAL_USDC", "1000")))
+    max_notional_usdc: Decimal = field(default_factory=lambda: Decimal(os.getenv("MAX_NOTIONAL_USDC", "1250")))
+    notional_usdc: Decimal = field(default_factory=lambda: Decimal(os.getenv("NOTIONAL_USDC", "1100")))
+    default_is_long: bool = field(
+        default_factory=lambda: os.getenv("DEFAULT_IS_LONG", "true").strip().lower()
+        in {"1", "true", "yes", "long", "buy"}
+    )
+    quote_decimals: int = field(default_factory=lambda: int(os.getenv("QUOTE_DECIMALS", "6")))
+    poll_interval_sec: float = field(default_factory=lambda: float(os.getenv("POLL_INTERVAL_SEC", "1.0")))
+    auto_restart_loop: bool = field(
+        default_factory=lambda: os.getenv("AUTO_RESTART_LOOP", "true").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+
+
+@dataclass
+class MarketSpecCache:
+    symbol: str
+    market_id: int
+    base_decimals: int
+    min_order_size_raw: int
+    tick_size_raw: int
+    step_size_raw: int
+
+
+@dataclass
+class TrackedOrder:
+    order_id: int
+    is_long: bool
+    is_close_order: bool
+    target_price_raw: int
+    remaining_size_raw: int
+
+
+class PerpAutonomousBot:
+    def __init__(self, cfg: BotConfig) -> None:
+        self.cfg = cfg
+        self.client = ChainClient(
+            substrate_ws=cfg.substrate_ws,
+            evm_rpc_url=cfg.evm_rpc_url,
+            private_key=cfg.private_key,
+            subaccount=cfg.subaccount,
+            net=cfg.net,
+        )
+        self._specs: Dict[str, MarketSpecCache] = {}
+        self._enabled: Set[str] = set()
+        self._tasks: Dict[str, asyncio.Task] = {}
+        self._tracked: Dict[str, TrackedOrder] = {}
+        self._entry_price_raw: Dict[str, int] = {}
+        self._open_side_map: Dict[str, bool] = {}
+        self._side_toggle: bool = cfg.default_is_long
+        self._stop = asyncio.Event()
+        self._ctrl_lock = asyncio.Lock()
+        self._io_lock = asyncio.Lock()
+
+    def _next_initial_side(self, sym: str) -> bool:
+        if sym in self._open_side_map:
+            return self._open_side_map[sym]
+        chosen = self._side_toggle
+        self._side_toggle = not self._side_toggle
+        self._open_side_map[sym] = chosen
+        return chosen
+
+    async def _emit(self, line: str) -> None:
+        async with self._io_lock:
+            print(line, flush=True)
+
+    async def log_open(self, sym: str, is_long: bool, price_raw: int) -> None:
+        side = "Long" if is_long else "Short"
+        price_str = str(from_quote_unit(price_raw, self.cfg.quote_decimals))
+        await self._emit(f"{_now_str()} | Open | {sym} | {side} | {price_str}")
+
+    async def log_close(self, sym: str, is_long: bool, price_raw: int) -> None:
+        side = "Long" if is_long else "Short"
+        price_str = str(from_quote_unit(price_raw, self.cfg.quote_decimals))
+        await self._emit(f"{_now_str()} | Close | {sym} | {side} | {price_str}")
+
+    async def log_modify(self, sym: str, is_long: bool, price_raw: int) -> None:
+        side = "Long" if is_long else "Short"
+        price_str = str(from_quote_unit(price_raw, self.cfg.quote_decimals))
+        await self._emit(f"{_now_str()} | Modify | {sym} | {side} | {price_str}")
+
+    async def log_error(self, sym: str, exc: Exception) -> None:
+        await self._emit(f"{_now_str()} | Error | {sym} | {_short_err(exc)}")
+
+    def _resolve_mid(self, symbol: str) -> int:
+        sym = symbol.upper()
+        if sym in MARKET_ID_MAP:
+            return MARKET_ID_MAP[sym]
+        return int(self.client._resolve_perp_market_id(market_id=None, symbol=sym))
+
+    def _get_spec(self, symbol: str) -> MarketSpecCache:
+        sym = symbol.upper()
+        if sym in self._specs:
+            return self._specs[sym]
+        mid = self._resolve_mid(sym)
+        info = self.client.perp_market.perp_markets(market_id=mid)
+        spec = info.order_spec
+        cached = MarketSpecCache(
+            symbol=sym,
+            market_id=mid,
+            base_decimals=int(info.base_decimal),
+            min_order_size_raw=int(spec.min_order_size),
+            tick_size_raw=int(spec.tick_size),
+            step_size_raw=int(spec.step_size),
+        )
+        self._specs[sym] = cached
+        return cached
+
+    def _snap_size_raw(self, raw_size: int, spec: MarketSpecCache) -> int:
+        step = max(1, spec.step_size_raw)
+        snapped = (max(0, int(raw_size)) // step) * step
+        return max(snapped, spec.min_order_size_raw)
+
+    def _snap_price_raw(self, raw_price: int, spec: MarketSpecCache, is_long: bool) -> int:
+        tick = max(1, spec.tick_size_raw)
+        p = max(1, int(raw_price))
+        return (p // tick) * tick if is_long else ((p + tick - 1) // tick) * tick
+
+    def _fetch_orderbook_ticks(self, market_id: int, fallback_mark_raw: int) -> Tuple[int, int]:
+        pm = self.client.perp_market
+        for method_name in ("orderbook", "order_book", "get_orderbook", "depth", "l2_book"):
+            fn = getattr(pm, method_name, None)
+            if not callable(fn):
+                continue
+            try:
+                book = fn(market_id=market_id)
+                bids = getattr(book, "bids", None) or (book.get("bids") if isinstance(book, dict) else None)
+                asks = getattr(book, "asks", None) or (book.get("asks") if isinstance(book, dict) else None)
+                best_bid = None
+                best_ask = None
+                if bids:
+                    top_b = bids[0]
+                    best_bid = top_b[0] if isinstance(top_b, (list, tuple)) else getattr(top_b, "price", None)
+                if asks:
+                    top_a = asks[0]
+                    best_ask = top_a[0] if isinstance(top_a, (list, tuple)) else getattr(top_a, "price", None)
+                if best_bid is not None and best_ask is not None:
+                    b_raw = int(best_bid)
+                    a_raw = int(best_ask)
+                    if b_raw > 0 and a_raw > 0:
+                        return b_raw, a_raw
+            except Exception:
+                continue
+        return fallback_mark_raw, fallback_mark_raw
+
+    def _tick1_price_raw(
+        self,
+        *,
+        sym: str,
+        best_bid_raw: int,
+        best_ask_raw: int,
+        is_long: bool,
+        is_close_order: bool,
+        entry_price_raw: Optional[int] = None,
+    ) -> int:
+        spec = self._get_spec(sym)
+        tick = max(1, spec.tick_size_raw)
+        raw_tick1 = best_bid_raw if is_long else best_ask_raw
+        price_raw = self._snap_price_raw(raw_tick1, spec, is_long=is_long)
+
+        if is_long and best_ask_raw > 0 and price_raw >= best_ask_raw:
+            price_raw = max(tick, self._snap_price_raw(best_ask_raw - tick, spec, is_long=True))
+        elif (not is_long) and best_bid_raw > 0 and price_raw <= best_bid_raw:
+            price_raw = self._snap_price_raw(best_bid_raw + tick, spec, is_long=False)
+
+        if is_close_order and entry_price_raw is not None and entry_price_raw > 0 and price_raw == entry_price_raw:
+            if is_long:
+                candidate = entry_price_raw - tick
+                if best_ask_raw <= 0 or candidate < best_ask_raw:
+                    price_raw = max(tick, candidate)
+                else:
+                    price_raw = entry_price_raw + tick
+            else:
+                candidate = entry_price_raw + tick
+                if best_bid_raw <= 0 or candidate > best_bid_raw:
+                    price_raw = candidate
+                else:
+                    price_raw = max(tick, entry_price_raw - tick)
+
+        return price_raw
+
+    def _open_size_raw(self, mark_price_raw: int, sym: str) -> int:
+        spec = self._get_spec(sym)
+        mark_dec = from_quote_unit(mark_price_raw, self.cfg.quote_decimals)
+        if mark_dec <= 0:
+            return spec.min_order_size_raw
+        notional = min(max(self.cfg.notional_usdc, self.cfg.min_notional_usdc), self.cfg.max_notional_usdc)
+        b_scale = Decimal(10) ** -spec.base_decimals
+        base_qty = (notional / mark_dec).quantize(b_scale, rounding=ROUND_DOWN)
+        return self._snap_size_raw(to_base_unit(base_qty, spec.base_decimals), spec)
+
+    @staticmethod
+    def _extract_order_id(res: Any, fallback: Optional[int] = None) -> Optional[int]:
+        for attr in ("order_id", "new_order_id", "id"):
+            val = getattr(res, attr, None)
+            if val is not None:
+                return int(val)
+        ev = getattr(res, "event", None)
+        if isinstance(ev, dict):
+            for k in ("order_id", "new_order_id", "orderId"):
+                if ev.get(k) is not None:
+                    return int(ev[k])
+        return fallback
+
+    def _fetch_order_detail(self, order_id: int) -> Optional[Any]:
+        try:
+            return self.client.perp_market.order_info(user=self.cfg.subaccount, order_id=int(order_id))
+        except Exception:
+            return None
+
+    def _read_snapshot(self, sym: str):
+        spec = self._get_spec(sym)
+        mark_raw = int(self.client.perp_market.mark_price_for(market_id=spec.market_id))
+        best_bid_raw, best_ask_raw = self._fetch_orderbook_ticks(spec.market_id, mark_raw)
+        positions = self.client.perp_market.user_perp_positions(user=self.cfg.subaccount, market_ids=[spec.market_id])
+        active_orders = [
+            o
+            for o in self.client.perp_market.user_active_orders(user=self.cfg.subaccount)
+            if int(getattr(o, "market_id", -1)) == spec.market_id
+        ]
+        active_pos: Optional[tuple[int, bool, int]] = None
+        for p in positions:
+            raw_amt = int(getattr(p, "base_asset_amount", 0))
+            if raw_amt != 0:
+                is_long_attr = getattr(p, "is_long", None)
+                pos_is_long = bool(is_long_attr) if is_long_attr is not None else (raw_amt > 0)
+                entry_raw = 0
+                for attr in ("entry_price", "avg_entry_price", "open_price"):
+                    val = getattr(p, attr, None)
+                    if val is not None and int(val) > 0:
+                        entry_raw = int(val)
+                        break
+                active_pos = (abs(raw_amt), pos_is_long, entry_raw)
+                break
+        return spec, mark_raw, best_bid_raw, best_ask_raw, active_pos, active_orders
+
+    async def _submit_limit_maker(self, *, sym: str, market_id: int, is_long: bool, size_raw: int, price_raw: int, is_close_order: bool) -> None:
+        if int(size_raw) <= 0:
+            return
+        res = await asyncio.to_thread(
+            self.client.perp_market.place_perp_order_limit,
+            market_id=market_id,
+            is_long=is_long,
+            size=int(size_raw),
+            price=int(price_raw),
+            take_profit=None,
+            stop_loss=None,
+            post_only=1,
+        )
+        oid = self._extract_order_id(res)
+        if oid is not None:
+            self._tracked[sym] = TrackedOrder(oid, is_long, is_close_order, int(price_raw), int(size_raw))
+        if is_close_order:
+            await self.log_close(sym, is_long, int(price_raw))
+        else:
+            self._entry_price_raw[sym] = int(price_raw)
+            await self.log_open(sym, is_long, int(price_raw))
+
+    async def _atomic_modify_maker(self, *, sym: str, market_id: int, order_id: int, is_long: bool, new_price_raw: int, remaining_size_raw: int, is_close_order: bool) -> None:
+        if int(remaining_size_raw) <= 0:
+            return
+        try:
+            res = await asyncio.to_thread(
+                self.client.perp_market.modify_order,
+                market_id=market_id,
+                order_id=int(order_id),
+                is_long=is_long,
+                price=int(new_price_raw),
+                size=int(remaining_size_raw),
+                new_total_quantity=None,
+                take_profit=None,
+                stop_loss=None,
+                post_only=1,
+            )
+        except Exception as exc:
+            if "OrderNotFound" in str(exc) or "22_13" in str(exc):
+                self._tracked.pop(sym, None)
+                return
+            raise
+        new_oid = self._extract_order_id(res, fallback=int(order_id))
+        self._tracked[sym] = TrackedOrder(int(new_oid), is_long, is_close_order, int(new_price_raw), int(remaining_size_raw))
+        await self.log_modify(sym, is_long, int(new_price_raw))
+
+    async def _cancel_order(self, sym: str, market_id: int, order_id: int) -> None:
+        try:
+            await asyncio.to_thread(self.client.perp_market.cancel_order, market_id=market_id, order_id=int(order_id))
+        except Exception as exc:
+            if "OrderNotFound" not in str(exc) and "22_13" not in str(exc):
+                raise
+        finally:
+            self._tracked.pop(sym, None)
+
+    async def _symbol_loop(self, sym: str) -> None:
+        while not self._stop.is_set() and sym in self._enabled:
+            try:
+                spec, mark_raw, best_bid_raw, best_ask_raw, active_pos, active_orders = await asyncio.to_thread(self._read_snapshot, sym)
+                if active_pos is not None:
+                    pos_size_raw, pos_is_long, pos_entry_raw = active_pos
+                    entry_raw = pos_entry_raw if pos_entry_raw > 0 else self._entry_price_raw.get(sym, 0)
+                    if entry_raw > 0:
+                        self._entry_price_raw[sym] = entry_raw
+                    close_is_long = not pos_is_long
+                    expected_close_price = self._tick1_price_raw(
+                        sym=sym,
+                        best_bid_raw=best_bid_raw,
+                        best_ask_raw=best_ask_raw,
+                        is_long=close_is_long,
+                        is_close_order=True,
+                        entry_price_raw=entry_raw if entry_raw > 0 else None,
+                    )
+                    if active_orders:
+                        order = active_orders[0]
+                        oid = int(getattr(order, "order_id"))
+                        detail = await asyncio.to_thread(self._fetch_order_detail, oid)
+                        rem_raw = int(getattr(detail, "size_remain", 0)) if detail is not None else pos_size_raw
+                        target_rem = min(pos_size_raw, rem_raw)
+                        prev = self._tracked.get(sym)
+                        last_price = prev.target_price_raw if prev and prev.is_close_order else -1
+                        if target_rem > 0 and expected_close_price != last_price:
+                            await self._atomic_modify_maker(
+                                sym=sym, market_id=spec.market_id, order_id=oid, is_long=close_is_long,
+                                new_price_raw=expected_close_price, remaining_size_raw=target_rem, is_close_order=True,
+                            )
+                    else:
+                        await self._submit_limit_maker(
+                            sym=sym, market_id=spec.market_id, is_long=close_is_long,
+                            size_raw=pos_size_raw, price_raw=expected_close_price, is_close_order=True,
+                        )
+                else:
+                    self._entry_price_raw.pop(sym, None)
+                    open_side = self._next_initial_side(sym)
+                    if active_orders:
+                        order = active_orders[0]
+                        oid = int(getattr(order, "order_id"))
+                        detail = await asyncio.to_thread(self._fetch_order_detail, oid)
+                        if detail is None:
+                            self._tracked.pop(sym, None)
+                            await asyncio.sleep(self.cfg.poll_interval_sec)
+                            continue
+                        orig_raw = int(getattr(detail, "size", 0))
+                        rem_raw = int(getattr(detail, "size_remain", 0))
+                        filled_raw = int(getattr(detail, "size_filled", max(0, orig_raw - rem_raw)))
+                        if rem_raw <= 0:
+                            self._tracked.pop(sym, None)
+                            await asyncio.sleep(self.cfg.poll_interval_sec)
+                            continue
+                        expected_open_price = self._tick1_price_raw(
+                            sym=sym,
+                            best_bid_raw=best_bid_raw,
+                            best_ask_raw=best_ask_raw,
+                            is_long=open_side,
+                            is_close_order=False,
+                        )
+                        prev = self._tracked.get(sym)
+                        last_price = prev.target_price_raw if prev and not prev.is_close_order else -1
+                        if expected_open_price != last_price:
+                            if filled_raw > 0 and rem_raw > 0:
+                                await self._cancel_order(sym, spec.market_id, oid)
+                                continue
+                            await self._atomic_modify_maker(
+                                sym=sym, market_id=spec.market_id, order_id=oid, is_long=open_side,
+                                new_price_raw=expected_open_price, remaining_size_raw=rem_raw, is_close_order=False,
+                            )
+                    else:
+                        self._tracked.pop(sym, None)
+                        open_sz = self._open_size_raw(mark_raw, sym)
+                        open_pr = self._tick1_price_raw(
+                            sym=sym,
+                            best_bid_raw=best_bid_raw,
+                            best_ask_raw=best_ask_raw,
+                            is_long=open_side,
+                            is_close_order=False,
+                        )
+                        await self._submit_limit_maker(
+                            sym=sym, market_id=spec.market_id, is_long=open_side,
+                            size_raw=open_sz, price_raw=open_pr, is_close_order=False,
+                        )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                await self.log_error(sym, exc)
+                if not self.cfg.auto_restart_loop:
+                    break
+            await asyncio.sleep(self.cfg.poll_interval_sec)
+
+    async def _enable_locked(self, sym: str) -> None:
+        self._enabled.add(sym)
+        self._next_initial_side(sym)
+        await asyncio.to_thread(self._get_spec, sym)
+        self._tasks[sym] = asyncio.create_task(self._symbol_loop(sym), name=f"perp-{sym}")
+
+    async def _disable_locked(self, sym: str) -> None:
+        self._enabled.discard(sym)
+        self._tracked.pop(sym, None)
+        task = self._tasks.pop(sym, None)
         if task is not None and not task.done():
             task.cancel()
-            tasks.append(task)
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    for state in _WRITERS.values():
-        state["task"] = None
-
-
-async def _writer_loop(market_id, queue):
-    while True:
-        priority, sequence, fn, args, future = await queue.get()
-        try:
-            if future.cancelled():
-                continue
-            result = await asyncio.to_thread(fn, *args)
-            if not future.done():
-                future.set_result(result)
-        except Exception as exc:
-            if not future.done():
-                future.set_exception(exc)
-        finally:
-            queue.task_done()
-
-
-async def _submit_write(market_id, priority, fn, *args):
-    mid = int(market_id)
-    state = _WRITERS.get(mid)
-    if state is None:
-        raise RuntimeError(f"Writer is not running for market_id={mid}")
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-    state["queue"].put_nowait(
-        (priority, next(_WRITE_SEQUENCE), fn, args, future)
-    )
-    return await future
-
-
-def raw_price(price):
-    return int((D(price) * PRICE_SCALE).to_integral_value(rounding=ROUND_DOWN))
-
-
-def raw_size(qty, decimals):
-    return int(
-        (D(qty) * (Decimal(10) ** int(decimals))).to_integral_value(
-            rounding=ROUND_DOWN
-        )
-    )
-
-
-def human_size(raw, decimals):
-    return D(raw) / (Decimal(10) ** int(decimals))
-
-
-def snap_qty(qty, step):
-    step = D(step)
-    if step <= 0:
-        raise ValueError("Invalid step_size")
-    return (D(qty) / step).to_integral_value(rounding=ROUND_DOWN) * step
-
-
-def maker_price(side, bids, asks, tick, symbol):
-    if not bids or not asks:
-        raise RuntimeError("Empty orderbook")
-    bid, ask = max(map(D, bids)), min(map(D, asks))
-    if bid <= 0 or ask <= 0 or bid >= ask:
-        raise RuntimeError("Invalid orderbook")
-    mid = (bid + ask) / Decimal(2)
-    pct = PCT_BY_SYMBOL[symbol]
-    tick = D(tick)
-    if side == "BUY":
-        target = mid * (Decimal(1) - pct)
-        price = (target / tick).to_integral_value(rounding=ROUND_DOWN) * tick
-        if price >= ask:
-            raise RuntimeError("BUY price would cross ask")
-    else:
-        target = mid * (Decimal(1) + pct)
-        price = (target / tick).to_integral_value(rounding=ROUND_UP) * tick
-        if price <= bid:
-            raise RuntimeError("SELL price would cross bid")
-    if price <= 0:
-        raise RuntimeError("Invalid calculated price")
-    return price
-
-
-def _extract_order_id(result):
-    value = field(result, "order_id", "id", default=None)
-    if value is None and isinstance(result, dict):
-        data = result.get("data")
-        if isinstance(data, dict):
-            value = data.get("order_id", data.get("id"))
-    if value is None:
-        raise RuntimeError("Order response did not contain order_id")
-    return str(unwrap(value))
-
-
-def _place_maker_sync(chain, market_id, side, qty, price, decimals, reduce_only, raw_qty_override=None):
-    raw_qty = int(raw_qty_override) if raw_qty_override is not None else raw_size(qty, decimals)
-    if raw_qty <= 0:
-        raise ValueError("Invalid order quantity")
-    result = chain.perp_market.place_perp_order_limit(
-        market_id=int(market_id),
-        is_long=(side == "BUY"),
-        size=raw_qty,
-        price=raw_price(price),
-        **({"reduce_only": True} if reduce_only else {}),
-        post_only=1,
-        wait_for_finalized=False,
-    )
-    return _extract_order_id(result)
-
-
-async def place_maker(
-    chain, market_id, side, qty, price, decimals, reduce_only=False,
-    raw_qty_override=None
-):
-    mid = int(market_id)
-    gate = _ORDER_GATE.get(mid)
-    pending = _CLOSE_PENDING.get(mid)
-    if gate is None or pending is None:
-        raise RuntimeError(f"Order gate is not initialized for market_id={mid}")
-
-    if reduce_only:
-        pending.set()
-        try:
-            async with gate:
-                return await _submit_write(
-                    mid, 0, _place_maker_sync,
-                    chain, mid, side, qty, price, decimals, True, raw_qty_override
-                )
-        finally:
-            pending.clear()
-
-    while True:
-        if pending.is_set():
-            await asyncio.sleep(0.02)
-            continue
-        async with gate:
-            if pending.is_set():
-                continue
-            return await _submit_write(
-                mid, 10, _place_maker_sync,
-                chain, mid, side, qty, price, decimals, False
-            )
-
-
-def _cancel_sync(chain, market_id, order_id):
-    return chain.perp_market.cancel_order(
-        market_id=int(market_id), order_id=order_id
-    )
-
-
-async def cancel_maker(chain, market_id, order_id, close_order=False):
-    mid = int(market_id)
-    gate = _ORDER_GATE.get(mid)
-    pending = _CLOSE_PENDING.get(mid)
-    if gate is None or pending is None:
-        raise RuntimeError(f"Order gate is not initialized for market_id={mid}")
-
-    if close_order:
-        pending.set()
-        try:
-            async with gate:
-                return await _submit_write(
-                    mid, 0, _cancel_sync, chain, mid, order_id
-                )
-        finally:
-            pending.clear()
-
-    return await _submit_write(
-        mid, 5, _cancel_sync, chain, mid, order_id
-    )
-
-
-def _read_position_sync(chain, subaccount, market_id):
-    return chain.perp_market.user_perp_positions(
-        user=subaccount, market_ids=[int(market_id)]
-    )
-
-
-def _position_from_result(result, market_id):
-    rows = field(result, "positions", "data", default=result)
-    if isinstance(rows, dict):
-        rows = rows.get("positions", rows.get("data", [rows]))
-    if rows is None:
-        return None
-    if not isinstance(rows, (list, tuple)):
-        rows = [rows]
-
-    for p in rows:
-        mid = field(p, "market_id", "marketId", default=market_id)
-        try:
-            if int(unwrap(mid)) != int(market_id):
-                continue
-        except Exception:
-            pass
-
-        raw_field = None
-        raw_value = 0
-        for name in (
-            "base_asset_amount", "baseAssetAmount", "size",
-            "quantity", "position_size"
-        ):
-            candidate = field(p, name, default=None)
-            if candidate is not None:
-                raw_field, raw_value = name, candidate
-                break
-        try:
-            signed_raw = int(unwrap(raw_value))
-        except Exception:
-            signed_raw = 0
-        if signed_raw == 0:
-            continue
-
-        direction = unwrap(field(p, "is_long", "isLong", "is_buy", default=None))
-        # DeepX PerpPositionInfo defines is_long as the position direction.
-        # base_asset_amount is used for size, not direction, when is_long exists.
-        if direction is not None:
-            if isinstance(direction, str):
-                is_long = direction.strip().upper() in (
-                    "LONG", "BUY", "TRUE", "1"
-                )
-            else:
-                is_long = bool(direction)
-        else:
-            is_long = signed_raw > 0
-
-        entry_name = None
-        entry_value = None
-        for name in (
-            "entry_price_e6", "entryPriceE6", "entry_price",
-            "entryPrice", "average_entry_price", "avg_entry_price",
-            "avgEntryPrice"
-        ):
-            candidate = field(p, name, default=None)
-            if candidate is not None:
-                entry_name, entry_value = name, candidate
-                break
-        try:
-            entry = D(unwrap(entry_value or 0))
-            if entry_name in ("entry_price_e6", "entryPriceE6"):
-                entry /= PRICE_SCALE
-        except Exception:
-            entry = Decimal(0)
-
-        return {
-            "quantity_raw": abs(signed_raw),
-            "signed_raw": signed_raw,
-            "is_long": is_long,
-            "entry_price": entry,
-        }
-    return None
-
-
-async def get_position(chain, subaccount, market_id, decimals):
-    result = await asyncio.to_thread(
-        _read_position_sync, chain, subaccount, market_id
-    )
-    state = _position_from_result(result, market_id)
-    if state is None:
-        return {
-            "quantity_raw": 0, "quantity": Decimal(0),
-            "is_long": None, "entry_price": Decimal(0)
-        }
-    state["quantity"] = human_size(state["quantity_raw"], decimals)
-    return state
-
-
-def _active_order_ids_sync(chain, subaccount):
-    result = chain.perp_market.user_active_orders(user=subaccount)
-    rows = field(result, "orders", "data", default=result)
-    if isinstance(rows, dict):
-        rows = rows.get("orders", rows.get("data", [rows]))
-    if rows is None:
-        return set()
-    if not isinstance(rows, (list, tuple)):
-        rows = [rows]
-    ids = set()
-    for item in rows:
-        oid = field(item, "order_id", "id", default=None)
-        if oid is not None:
-            ids.add(str(unwrap(oid)))
-    return ids
-
-
-def _active_orders_sync(chain, subaccount):
-    result = chain.perp_market.user_active_orders(user=subaccount)
-    rows = field(result, "orders", "data", default=result)
-    if isinstance(rows, dict):
-        rows = rows.get("orders", rows.get("data", [rows]))
-    if rows is None:
-        return []
-    if not isinstance(rows, (list, tuple)):
-        rows = [rows]
-    return list(rows)
-
-
-async def active_orders(chain, subaccount):
-    return await asyncio.to_thread(
-        _active_orders_sync, chain, subaccount
-    )
-
-
-async def active_order_ids(chain, subaccount):
-    return await asyncio.to_thread(_active_order_ids_sync, chain, subaccount)
-
-
-async def cancel_and_confirm(
-    chain, subaccount, market_id, order_id, symbol, close_order=False
-):
-    try:
-        await cancel_maker(
-            chain, market_id, order_id, close_order=close_order
-        )
-    except Exception:
-        # It may already have filled/disappeared; confirm from active orders.
-        pass
-
-    deadline = time.monotonic() + CANCEL_CONFIRM_SECONDS
-    while time.monotonic() < deadline:
-        try:
-            active = await active_order_ids(chain, subaccount)
-            if str(order_id) not in active:
-                return True
-        except Exception:
-            pass
-        await asyncio.sleep(POLL_INTERVAL)
-
-    log_error(symbol, "Cancel confirmation timeout; replacement stopped")
-    return False
-
-
-async def close_position(
-    chain, subaccount, cfg, get_book, symbol, opening_order_id=None
-):
-    market_id = int(cfg["market_id"])
-    decimals = int(cfg["base_decimal"])
-    tick = D(cfg["tick_size"])
-    step = D(cfg["step_size"])
-    opening_cancelled = opening_order_id is None
-
-    while True:
-        state = await get_position(chain, subaccount, market_id, decimals)
-        if state["quantity_raw"] <= 0:
-            return
-
-        close_side = "SELL" if state["is_long"] else "BUY"
-        bids, asks = await asyncio.to_thread(get_book)
-        price = maker_price(close_side, bids, asks, tick, symbol)
-        step_raw = raw_size(step, decimals)
-        if step_raw <= 0:
-            raise RuntimeError("Invalid raw step size")
-        close_raw = (int(state["quantity_raw"]) // step_raw) * step_raw
-        qty = human_size(close_raw, decimals)
-        if close_raw <= 0 or qty <= 0:
-            raise RuntimeError("Close quantity rounded to zero")
-
-        # Close submission has highest priority and happens BEFORE cancelling
-        # the opening remainder or servicing another coin's new opening order.
-        try:
-            order_id = await place_maker(
-                chain, market_id, close_side, qty, price, decimals,
-                reduce_only=True, raw_qty_override=close_raw
-            )
-        except Exception as exc:
-            if "InvalidReduceOnlySize" not in str(exc):
-                raise
-
-            log_error(
-                symbol,
-                "Reduce-only size rejected; refreshing position before retry"
-            )
-            await asyncio.sleep(POLL_INTERVAL)
-            continue
-
-        log_close(symbol, close_side, price, qty)
-
-        if not opening_cancelled:
-            opening_cancelled = True
             try:
-                active = await active_order_ids(chain, subaccount)
-                if str(opening_order_id) in active:
-                    await cancel_and_confirm(
-                        chain, subaccount, market_id, opening_order_id,
-                        symbol, close_order=False
-                    )
-            except Exception as exc:
-                log_error(symbol, f"Opening remainder cancel: {exc}")
-
-        started = time.monotonic()
-        reprice = False
-        while time.monotonic() - started < ORDER_LIFETIME:
-            current = await get_position(
-                chain, subaccount, market_id, decimals
-            )
-            if current["quantity_raw"] <= 0:
-                try:
-                    active = await active_order_ids(chain, subaccount)
-                    if str(order_id) in active:
-                        await cancel_and_confirm(
-                            chain, subaccount, market_id, order_id,
-                            symbol, close_order=True
-                        )
-                except Exception:
-                    pass
-                return
-
-            try:
-                active = await active_order_ids(chain, subaccount)
-                if str(order_id) not in active:
-                    # It may have partially filled or been rejected; refresh
-                    # position and submit a close for the remaining quantity.
-                    reprice = True
-                    break
-            except Exception:
+                await task
+            except asyncio.CancelledError:
                 pass
-            await asyncio.sleep(POLL_INTERVAL)
 
-        if not reprice:
-            # At 15 seconds cancel the old close first. The replacement is
-            # queued at priority 0, ahead of all priority-10 opening orders.
-            if not await cancel_and_confirm(
-                chain, subaccount, market_id, order_id, symbol,
-                close_order=True
-            ):
-                raise RuntimeError("Close order still active; no duplicate")
-        # Loop immediately: re-read remaining quantity/book and submit new close.
+    async def enable_symbols(self, symbols: list[str]) -> list[str]:
+        msgs: list[str] = []
+        async with self._ctrl_lock:
+            for raw in symbols:
+                sym = raw.strip().upper()
+                if sym not in SUPPORTED_SYMBOLS:
+                    msgs.append(f"invalid symbol: {raw}")
+                elif sym in self._enabled:
+                    msgs.append(f"{sym}: already running")
+                else:
+                    await self._enable_locked(sym)
+                    msgs.append(f"{sym}: enabled")
+        return msgs
 
+    async def disable_symbols(self, symbols: list[str]) -> list[str]:
+        msgs: list[str] = []
+        async with self._ctrl_lock:
+            for raw in symbols:
+                sym = raw.strip().upper()
+                if sym not in self._enabled:
+                    msgs.append(f"{sym}: already stopped")
+                else:
+                    await self._disable_locked(sym)
+                    msgs.append(f"{sym}: disabled")
+        return msgs
 
-async def run_cycle(
-    chain, subaccount, cfg, get_book, symbol, target_usd, side
-):
-    market_id = int(cfg["market_id"])
-    decimals = int(cfg["base_decimal"])
-    tick = D(cfg["tick_size"])
-    step = D(cfg["step_size"])
-    min_qty = D(cfg["min_qty"])
+    async def set_symbols(self, symbols: list[str]) -> str:
+        target = {s.strip().upper() for s in symbols if s.strip().upper() in SUPPORTED_SYMBOLS}
+        async with self._ctrl_lock:
+            for sym in list(self._enabled - target):
+                await self._disable_locked(sym)
+            for sym in list(target - self._enabled):
+                await self._enable_locked(sym)
+        return self.status_text()
 
-    while True:
-        bids, asks = await asyncio.to_thread(get_book)
-        price = maker_price(side, bids, asks, tick, symbol)
-        qty = snap_qty(D(target_usd) / price, step)
-        if qty < min_qty:
-            raise RuntimeError("Calculated quantity below minimum")
+    def status_text(self) -> str:
+        active = sorted(self._enabled)
+        return f"active ({len(active)}): {', '.join(active) if active else 'none'}"
 
-        order_id = await place_maker(
-            chain, market_id, side, qty, price, decimals,
-            reduce_only=False
-        )
-        log_order(symbol, side, price, qty)
-
-        started = time.monotonic()
-        replace_now = False
-        while time.monotonic() - started < ORDER_LIFETIME:
-            state = await get_position(
-                chain, subaccount, market_id, decimals
-            )
-            if state["quantity_raw"] > 0:
-                log_position(
-                    symbol,
-                    "LONG" if state["is_long"] else "SHORT",
-                    state["entry_price"],
-                )
-                # Close first. Do not wait for opening remainder cancellation.
-                await close_position(
-                    chain, subaccount, cfg, get_book, symbol,
-                    opening_order_id=order_id
-                )
-                return
-
+    async def terminal_loop(self) -> None:
+        print("Commands: enable <SYM...> | disable <SYM...> | set <SYM...> | status | quit", flush=True)
+        loop = asyncio.get_running_loop()
+        while not self._stop.is_set():
             try:
-                active = await active_order_ids(chain, subaccount)
-                if str(order_id) not in active:
-                    replace_now = True
-                    break
+                line = await loop.run_in_executor(None, sys.stdin.readline)
             except Exception:
-                pass
-            await asyncio.sleep(POLL_INTERVAL)
+                await asyncio.sleep(2.0)
+                continue
+            if not line:
+                await asyncio.sleep(5.0)
+                continue
+            parts = shlex.split(line.strip())
+            if not parts:
+                continue
+            cmd, args = parts[0].lower(), parts[1:]
+            if cmd in {"quit", "exit"}:
+                self._stop.set()
+                await self.set_symbols([])
+                break
+            if cmd == "status":
+                print(self.status_text(), flush=True)
+            elif cmd == "enable":
+                for m in await self.enable_symbols(args):
+                    print(m, flush=True)
+            elif cmd == "disable":
+                for m in await self.disable_symbols(args):
+                    print(m, flush=True)
+            elif cmd == "set":
+                print(await self.set_symbols(args), flush=True)
 
-        if not replace_now:
-            if not await cancel_and_confirm(
-                chain, subaccount, market_id, order_id, symbol,
-                close_order=False
-            ):
-                raise RuntimeError("Opening order still active; no duplicate")
+    async def run(self, initial_symbols: Optional[list[str]] = None) -> None:
+        if initial_symbols:
+            await self.set_symbols(initial_symbols)
+        await self.terminal_loop()
+        self.client.close()
 
-        # A fill can occur while the opening cancellation is being processed.
-        state = await get_position(chain, subaccount, market_id, decimals)
-        if state["quantity_raw"] > 0:
-            log_position(
-                symbol,
-                "LONG" if state["is_long"] else "SHORT",
-                state["entry_price"],
-            )
-            await close_position(
-                chain, subaccount, cfg, get_book, symbol,
-                opening_order_id=order_id
-            )
-            return
-        # Unfilled opening: same side/notional, fresh book, immediate replace.
+
+if __name__ == "__main__":
+    cfg = BotConfig()
+    bot = PerpAutonomousBot(cfg)
+    raw_init = os.getenv("INITIAL_SYMBOLS", ",".join(DEFAULT_SYMBOLS))
+    init_list = [s.strip().upper() for s in raw_init.split(",") if s.strip()]
+    asyncio.run(bot.run(init_list))
